@@ -4,31 +4,52 @@ using System.Net.WebSockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Collections.Generic;
+using System.Linq;
+using System.IO;
+using System.IO.Compression;
+using MessagePack;
+
+// Re-defining the protocol here for the client to use
+public enum MessageType : byte
+{
+    FullState = 1,
+    DeltaState = 2
+}
 
 public class WebSocketClient : MonoBehaviour
 {
     // Configure in the Unity Inspector
-    public string serverDomainOrIP = "localhost"; // Or "127.0.0.1", or a public IP/domain
+    public string serverDomainOrIP = "localhost";
     public int serverPort = 5000;
-    
-    // The full URI for the WebSocket connection
+
     private string _wsUri;
     private ClientWebSocket _webSocket;
     private CancellationTokenSource _cancellationTokenSource;
+    
+    // NOTE: DataRenderer must have InitializeState(SimSaveState) and PatchState(SimDeltaState)
+    private DataRenderer dataRenderer; 
+    
+    // Store the current full state on the client after the first sync
+    private SimSaveState _currentState; 
 
     private void Start()
     {
-        // Construct the WebSocket URI, typically starting with ws:// or wss://
-        // ws:// for unencrypted, wss:// for encrypted (like HTTPS)
-        _wsUri = $"wss://{serverDomainOrIP}:{serverPort}/";
+        _wsUri = $"ws://{serverDomainOrIP}:{serverPort}/"; 
+        dataRenderer = GetComponent<DataRenderer>();
         
+        if (UnityMainThreadDispatcher.Instance() == null)
+        {
+             Debug.LogError("UnityMainThreadDispatcher is missing from the scene!");
+        }
+
         Debug.Log($"Attempting to connect to: {_wsUri}");
         ConnectWebSocket();
     }
 
     private async void ConnectWebSocket()
     {
-        // Ensure only one connection attempt is active
+        // ... (Connection logic remains the same)
         if (_webSocket != null && _webSocket.State == WebSocketState.Open)
         {
             Debug.LogWarning("WebSocket is already open.");
@@ -40,11 +61,9 @@ public class WebSocketClient : MonoBehaviour
 
         try
         {
-            // Connect to the server asynchronously
             await _webSocket.ConnectAsync(new Uri(_wsUri), _cancellationTokenSource.Token);
             Debug.Log("WebSocket connected!");
 
-            // Start the message receiving loop in the background
             _ = Task.Run(() => ReceiveMessagesAsync(_cancellationTokenSource.Token));
         }
         catch (WebSocketException ex)
@@ -59,13 +78,22 @@ public class WebSocketClient : MonoBehaviour
 
     private async Task ReceiveMessagesAsync(CancellationToken cancellationToken)
     {
-        byte[] buffer = new byte[8192];
+        byte[] buffer = new byte[8192]; 
         
         while (_webSocket.State == WebSocketState.Open && !cancellationToken.IsCancellationRequested)
         {
             try
             {
-                var result = await _webSocket.ReceiveAsync(new ArraySegment<byte>(buffer), cancellationToken);
+                var messageData = new List<byte>();
+                WebSocketReceiveResult result;
+
+                do
+                {
+                    var segment = new ArraySegment<byte>(buffer);
+                    result = await _webSocket.ReceiveAsync(segment, cancellationToken);
+                    messageData.AddRange(segment.Array.Take(result.Count));
+
+                } while (!result.EndOfMessage && !cancellationToken.IsCancellationRequested);
 
                 if (result.MessageType == WebSocketMessageType.Close)
                 {
@@ -73,23 +101,19 @@ public class WebSocketClient : MonoBehaviour
                     Debug.Log("Server initiated close.");
                     break;
                 }
-                
-                // Process the received message
-                string message = Encoding.UTF8.GetString(buffer, 0, result.Count);
-                
-                // IMPORTANT: Use Unity's main thread for UI updates or most game logic
-                // The SimSaveState JSON is what you expect to receive.
-                UnityMainThreadDispatcher.Instance().Enqueue(() => 
+
+                if (result.MessageType == WebSocketMessageType.Binary && messageData.Count > 0)
                 {
-                    // Handle the JSON data (SimSaveState) here
-                    //? Debug.Log($"Received message (JSON data): {message.Substring(0, Math.Min(200, message.Length))}...");
-                    // Example: Deserialize the JSON and update the game state
-                    SimSaveState state = Newtonsoft.Json.JsonConvert.DeserializeObject<SimSaveState>(message);
-                });
+                    // 🎯 CORE FIX: Read the 1-byte message header
+                    MessageType messageType = (MessageType)messageData[0];
+                    byte[] compressedPayload = messageData.Skip(1).ToArray(); // Skip the header byte
+
+                    // Deserialize on the background thread
+                    ProcessIncomingMessage(messageType, compressedPayload);
+                }
             }
             catch (OperationCanceledException)
             {
-                // This is expected when the CancellationToken is signaled
                 break;
             }
             catch (Exception ex)
@@ -100,35 +124,74 @@ public class WebSocketClient : MonoBehaviour
         }
 
         Debug.Log("WebSocket receiving loop finished. Disconnected.");
-        // Ensure the WebSocket is closed and disposed
         if (_webSocket.State != WebSocketState.Closed)
         {
             await _webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Client disconnect", CancellationToken.None);
         }
         _webSocket.Dispose();
     }
-
-    public async Task SendMessageAsync(string message)
+    
+    private void ProcessIncomingMessage(MessageType messageType, byte[] compressedPayload)
     {
-        if (_webSocket.State == WebSocketState.Open)
+        try
         {
-            byte[] buffer = Encoding.UTF8.GetBytes(message);
-            await _webSocket.SendAsync(
-                new ArraySegment<byte>(buffer), 
-                WebSocketMessageType.Text, 
-                true, 
-                CancellationToken.None
-            );
+            // 1. Decompress and Deserialize based on type
+            object deserializedObject = DeserializePayload(compressedPayload, messageType);
+            
+            // 2. Queue the rendering/state update to the Unity main thread
+            UnityMainThreadDispatcher.Instance().Enqueue(() =>
+            {
+                if (messageType == MessageType.FullState)
+                {
+                    // Full state: Replace the entire world
+                    _currentState = (SimSaveState)deserializedObject;
+                    Debug.Log("Received FULL STATE. Initializing world...");
+                    // dataRenderer.InitializeState(_currentState); // Call your initialization logic
+                }
+                else if (messageType == MessageType.DeltaState)
+                {
+                    // Delta state: Apply patch to the existing world
+                    var delta = (SimDeltaState)deserializedObject;
+                    if (_currentState != null)
+                    {
+                        Debug.Log("Received DELTA STATE. Patching world...");
+                        // dataRenderer.PatchState(delta, _currentState); // Call your patching logic
+                    }
+                    else
+                    {
+                        Debug.LogWarning("Received DELTA before FULL STATE. Dropping update.");
+                    }
+                }
+            });
         }
-        else
+        catch (Exception ex)
         {
-            Debug.LogWarning("Cannot send message: WebSocket is not open.");
+            Debug.LogError($"Error processing incoming data: {ex.Message}");
         }
     }
-
+    
+    private object DeserializePayload(byte[] compressedData, MessageType messageType)
+    {
+        // This runs on the background thread!
+        using (var compressedStream = new MemoryStream(compressedData))
+        using (var decompressor = new GZipStream(compressedStream, CompressionMode.Decompress))
+        {
+            if (messageType == MessageType.FullState)
+            {
+                // Deserialize the large SimSaveState
+                return MessagePackSerializer.Deserialize<SimSaveState>(decompressor);
+            }
+            else if (messageType == MessageType.DeltaState)
+            {
+                // Deserialize the small SimDeltaState
+                return MessagePackSerializer.Deserialize<SimDeltaState>(decompressor);
+            }
+        }
+        return null;
+    }
+    
     private void OnApplicationQuit()
     {
-        // Cancel the receiving task and close the socket when the application quits
         DisconnectWebSocket();
     }
     

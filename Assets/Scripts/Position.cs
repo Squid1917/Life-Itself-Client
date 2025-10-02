@@ -1,9 +1,14 @@
 using System;
+using MessagePack;
 
+[MessagePackObject]
 public struct Position : IEquatable<Position>
 {
+    [Key(0)]
     public int X;
+    [Key(1)]
     public int Y;
+
     public static Position Invalid => new Position { X = -1, Y = -1 };
 
     public Position(int x, int y)
@@ -17,7 +22,7 @@ public struct Position : IEquatable<Position>
         return (float)Math.Sqrt(Math.Pow(a.X - b.X, 2) + Math.Pow(a.Y - b.Y, 2));
     }
 
-    public override bool Equals(object? obj)
+    public override bool Equals(object obj)
     {
         return obj is Position other && Equals(other);
     }
